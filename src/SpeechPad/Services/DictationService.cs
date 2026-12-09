@@ -14,10 +14,11 @@ namespace SpeechPad.Services;
 public sealed class DictationService : IAsyncDisposable
 {
     private const int SampleRate = 16000;
-    private const int MinSpeechMs = 400;
+    private const int MinSpeechMs = 300;
     private const int SilenceMsToEndPhrase = 600;
     private const int ForceChunkMs = 4000;
     private const int PrefillMs = 250;
+    private const int DetectionWindowMs = 30;
     private const float TargetSpeechRms = 0.08f;
     private const float PeakCeiling = 0.95f;
     private const float MaxGain = 12f;
@@ -38,12 +39,17 @@ public sealed class DictationService : IAsyncDisposable
     private bool _inSpeech;
     private int _silenceSamples;
     private int _speechSamples;
+    private int _voicedSamples;
     private float _noiseFloor = 0.002f;
     private int _calibrationSamples;
     private bool _calibrated;
     private bool _isStarting;
     private bool _disposed;
     private DateTime _lastLevelStatusUtc = DateTime.MinValue;
+    private DateTime _noticeUntilUtc = DateTime.MinValue;
+    private DateTime _lastNoticeUtc = DateTime.MinValue;
+    private string? _lastNotice;
+    private string? _pendingNotice;
     private float _peakSinceStatus;
 
     public string? MicrophoneDeviceId { get; set; }
@@ -88,6 +94,8 @@ public sealed class DictationService : IAsyncDisposable
                 .Build();
 
             ResetVadState();
+            _noticeUntilUtc = DateTime.MinValue;
+            _lastNotice = null;
             _calibrated = false;
             _calibrationSamples = 0;
             _noiseFloor = 0.002f;
@@ -126,7 +134,7 @@ public sealed class DictationService : IAsyncDisposable
             lock (_bufferLock)
             {
                 FlushNativeIntoPhraseBuffer();
-                if (_phraseBuffer.Count >= SampleRate * MinSpeechMs / 1000)
+                if (_voicedSamples >= SampleRate * MinSpeechMs / 1000)
                 {
                     trailing = _phraseBuffer.ToArray();
                 }
@@ -261,6 +269,7 @@ public sealed class DictationService : IAsyncDisposable
         }
 
         MaybeReportLevel();
+        FlushPendingNotice();
 
         if (completedPhrase is not null)
         {
@@ -402,7 +411,8 @@ public sealed class DictationService : IAsyncDisposable
             if (!_inSpeech && rms < _noiseFloor * 1.5f)
             {
                 _noiseFloor = (_noiseFloor * 0.95f) + (rms * 0.05f);
-                _noiseFloor = Math.Clamp(_noiseFloor, 0.0002f, 0.02f);
+                // A single loud noise must not push the floor so high that normal speech is ignored.
+                _noiseFloor = Math.Clamp(_noiseFloor, 0.0002f, 0.008f);
             }
 
             return;
@@ -412,15 +422,18 @@ public sealed class DictationService : IAsyncDisposable
         _noiseFloor = (_noiseFloor * 0.7f) + (Math.Max(rms, 0.0002f) * 0.3f);
         if (_calibrationSamples >= SampleRate)
         {
-            _noiseFloor = Math.Clamp(_noiseFloor * 1.4f, 0.0005f, 0.015f);
+            _noiseFloor = Math.Clamp(_noiseFloor * 1.4f, 0.0005f, 0.006f);
             _calibrated = true;
         }
     }
 
     private void AppendSamples(float[] samples, float rms, ref float[]? completedPhrase)
     {
-        var speechThreshold = SpeechThreshold;
-        var isLoud = rms >= speechThreshold;
+        // A 100 ms block that contains a word averages the word with its gaps.
+        // The loudest 30 ms inside the block is a much better "is someone talking" signal.
+        var level = Math.Max(rms, MaxWindowRms(samples));
+        var isLoud = level >= SpeechThreshold;
+        var isVoiced = level >= ConfirmThreshold;
         var silenceNeeded = SampleRate * SilenceMsToEndPhrase / 1000;
         var minSpeech = SampleRate * MinSpeechMs / 1000;
         var forceChunk = SampleRate * ForceChunkMs / 1000;
@@ -440,6 +453,11 @@ public sealed class DictationService : IAsyncDisposable
 
             _phraseBuffer.AddRange(samples);
             _speechSamples += samples.Length;
+            if (isVoiced)
+            {
+                _voicedSamples += samples.Length;
+            }
+
             _silenceSamples = 0;
         }
         else if (_inSpeech)
@@ -447,9 +465,19 @@ public sealed class DictationService : IAsyncDisposable
             _phraseBuffer.AddRange(samples);
             _silenceSamples += samples.Length;
 
-            if (_silenceSamples >= silenceNeeded && _speechSamples >= minSpeech)
+            if (_silenceSamples >= silenceNeeded)
             {
-                completedPhrase = _phraseBuffer.ToArray();
+                // Noise can trip the sensitive start level. Only hand Whisper a
+                // phrase that actually contains enough voice.
+                if (_voicedSamples >= minSpeech)
+                {
+                    completedPhrase = _phraseBuffer.ToArray();
+                }
+                else
+                {
+                    ReportDiscard(minSpeech);
+                }
+
                 ResetVadState();
             }
         }
@@ -464,7 +492,15 @@ public sealed class DictationService : IAsyncDisposable
 
         if (_inSpeech && _speechSamples >= forceChunk)
         {
-            completedPhrase = _phraseBuffer.ToArray();
+            if (_voicedSamples >= minSpeech)
+            {
+                completedPhrase = _phraseBuffer.ToArray();
+            }
+            else
+            {
+                ReportDiscard(minSpeech);
+            }
+
             ResetVadState();
         }
     }
@@ -473,6 +509,12 @@ public sealed class DictationService : IAsyncDisposable
     {
         var now = DateTime.UtcNow;
         if ((now - _lastLevelStatusUtc).TotalMilliseconds < 700)
+        {
+            return;
+        }
+
+        // Leave a discard notice on screen long enough to read.
+        if (now < _noticeUntilUtc)
         {
             return;
         }
@@ -495,12 +537,51 @@ public sealed class DictationService : IAsyncDisposable
                 : $"Listening… mic level {pct}% — raise this mic's input level in Windows if it stays low");
     }
 
+    /// <summary>
+    /// Tells the user why a phrase was not typed. Runs under the audio buffer
+    /// lock, so the status line is raised by the caller after it is released.
+    /// </summary>
+    private void ReportDiscard(int minSpeech)
+    {
+        _pendingNotice = _speechSamples < minSpeech
+            ? "Phrase too short — nothing typed"
+            : "Background noise ignored — nothing typed";
+    }
+
+    private void FlushPendingNotice()
+    {
+        var notice = _pendingNotice;
+        if (notice is null)
+        {
+            return;
+        }
+
+        _pendingNotice = null;
+        ShowNotice(notice);
+    }
+
+    /// <summary>Shows a status line and keeps the level meter from replacing it at once.</summary>
+    private void ShowNotice(string message)
+    {
+        var now = DateTime.UtcNow;
+        if (message == _lastNotice && (now - _lastNoticeUtc).TotalSeconds < 5)
+        {
+            return;
+        }
+
+        _lastNotice = message;
+        _lastNoticeUtc = now;
+        _noticeUntilUtc = now.AddSeconds(3);
+        StatusChanged?.Invoke(this, message);
+    }
+
     private void ResetVadState()
     {
         _phraseBuffer.Clear();
         _inSpeech = false;
         _silenceSamples = 0;
         _speechSamples = 0;
+        _voicedSamples = 0;
     }
 
     private async Task ProcessQueueAsync(CancellationToken cancellationToken)
@@ -525,7 +606,8 @@ public sealed class DictationService : IAsyncDisposable
             {
                 StatusChanged?.Invoke(this, "Transcribing…");
                 await TranscribeAsync(phrase, cancellationToken);
-                if (IsListening && !cancellationToken.IsCancellationRequested && _pendingPhrases.IsEmpty)
+                if (IsListening && !cancellationToken.IsCancellationRequested && _pendingPhrases.IsEmpty &&
+                    DateTime.UtcNow >= _noticeUntilUtc)
                 {
                     StatusChanged?.Invoke(this, "Listening… speak, then pause briefly");
                 }
@@ -543,18 +625,23 @@ public sealed class DictationService : IAsyncDisposable
 
     private async Task TranscribeAsync(float[] samples, CancellationToken cancellationToken)
     {
-        if (_processor is null || samples.Length < SampleRate * MinSpeechMs / 1000)
+        if (_processor is null)
         {
+            return;
+        }
+
+        if (samples.Length < SampleRate * MinSpeechMs / 1000)
+        {
+            ShowNotice("Phrase too short — nothing typed");
             return;
         }
 
         var parts = new List<string>();
         await foreach (var segment in _processor.ProcessAsync(NormalizeLevel(samples), cancellationToken))
         {
-            var text = CleanWhisperText(segment.Text);
-            if (!string.IsNullOrWhiteSpace(text))
+            if (!string.IsNullOrWhiteSpace(segment.Text))
             {
-                parts.Add(text);
+                parts.Add(segment.Text.Trim());
             }
         }
 
@@ -570,6 +657,7 @@ public sealed class DictationService : IAsyncDisposable
         if (formatted.Length == 0)
         {
             // The chunk was only background noise or a non-speech label.
+            ShowNotice("Only background noise — nothing typed");
             return;
         }
 
@@ -604,6 +692,7 @@ public sealed class DictationService : IAsyncDisposable
 
         _captureFormat = null;
         _nativeMono.Clear();
+        _pendingNotice = null;
 
         if (_cts is not null)
         {
@@ -632,8 +721,14 @@ public sealed class DictationService : IAsyncDisposable
         }
     }
 
-    /// <summary>RMS level that counts as speech, above the calibrated room noise.</summary>
+    /// <summary>Level that starts a phrase. Sensitive, so soft speech is heard.</summary>
     private float SpeechThreshold => Math.Max(_noiseFloor * 2.2f, 0.0015f);
+
+    /// <summary>
+    /// Level that counts as real voice. Steady noise that trips the sensitive
+    /// start level rarely reaches this, so it is not sent to Whisper.
+    /// </summary>
+    private float ConfirmThreshold => Math.Max(_noiseFloor * 3f, 0.004f);
 
     /// <summary>
     /// Maps RMS to a 0-100 meter on a decibel scale, so quiet speech still reads
@@ -648,6 +743,30 @@ public sealed class DictationService : IAsyncDisposable
 
         var db = 20 * Math.Log10(rms);
         return Math.Clamp((int)Math.Round((db + 60d) / 60d * 100d), 0, 100);
+    }
+
+    private static float MaxWindowRms(float[] samples)
+    {
+        var window = Math.Max(1, SampleRate * DetectionWindowMs / 1000);
+        if (samples.Length <= window)
+        {
+            return RootMeanSquare(samples);
+        }
+
+        var step = Math.Max(1, window / 2);
+        var best = 0f;
+        for (var start = 0; start + window <= samples.Length; start += step)
+        {
+            double sum = 0;
+            for (var i = start; i < start + window; i++)
+            {
+                sum += samples[i] * samples[i];
+            }
+
+            best = Math.Max(best, (float)Math.Sqrt(sum / window));
+        }
+
+        return best;
     }
 
     private static float Peak(float[] samples)
@@ -706,23 +825,6 @@ public sealed class DictationService : IAsyncDisposable
         }
 
         return (float)Math.Sqrt(sum / samples.Length);
-    }
-
-    private static string CleanWhisperText(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return string.Empty;
-        }
-
-        text = text.Trim();
-        if (text is "[BLANK_AUDIO]" or "[Silence]" or "(silence)" or "." or "..."
-            or "Thank you." or "Thanks for watching!")
-        {
-            return string.Empty;
-        }
-
-        return text;
     }
 
     private static string FriendlyError(Exception ex) =>

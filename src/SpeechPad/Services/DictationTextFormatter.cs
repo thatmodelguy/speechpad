@@ -93,8 +93,29 @@ public static class DictationTextFormatter
 
     /// <summary>A whole phrase that is nothing but a non-speech label.</summary>
     private static readonly Regex NoiseOnlyRegex = new(
-        @"^(?:(?:no|some|a\s+lot\s+of)\s+)?(?:(?:audible|ambient|background)\s+)*(?:noise|music|static|silence|wind|chatter|applause|laughter)\s*[.!?]*$",
+        @"^(?:(?:no|some|a\s+lot\s+of)\s+)?(?:(?:audible|ambient|background)\s+)*(?:noise|music|static|silence|wind|chatter|applause|laughter|typing|coughing|laughing|breathing|footsteps|rustling|clatter)\s*[.!?]*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Whisper describes steady background sounds as short phrases, usually
+    /// without brackets: "water splashing", "people talking in the background".
+    /// Only a phrase made up of a sound source plus an -ing or location word
+    /// is dropped, so normal sentences are left alone.
+    /// </summary>
+    private static readonly Regex BackgroundNoisePhraseRegex = new(
+        @"^(?:audible\s+|faint\s+|loud\s+|distant\s+)?(?:(?:the|a|an|some|several|many)\s+)?(?:water|rain|wind|music|people|voices?|crowd|traffic|cars?|dogs?|birds?|kids?|children|babies?|someone|somebody|footsteps|typing|paper|dishes|fan|tv|television|radio|phones?|doors?|engine|sirens?|alarms?|machines?|static|chairs?|applause|laughter)\b(?:\s+(?:[a-z]+ing|in|from|on|at|outside|nearby|background|distance|loudly|quietly)\b)(?:\s+\S+){0,3}\s*[.!?,]*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>Text Whisper invents on silence, taken from its training data.</summary>
+    private static readonly HashSet<string> HallucinationPhrases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "thank you",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "subscribe to my channel",
+        "amara.org",
+    };
 
     private static readonly Regex SpokenCommandRegex = BuildSpokenCommandRegex();
 
@@ -109,7 +130,14 @@ public static class DictationTextFormatter
         text = WhisperTokenRegex.Replace(text, " ");
         text = NormalizeSpaces(text);
 
-        if (text.Length == 0 || NoiseOnlyRegex.IsMatch(text))
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (NoiseOnlyRegex.IsMatch(text) ||
+            BackgroundNoisePhraseRegex.IsMatch(text) ||
+            IsHallucination(text))
         {
             return string.Empty;
         }
@@ -152,6 +180,13 @@ public static class DictationTextFormatter
         }
 
         return WithFirstLetter(text, upper: false);
+    }
+
+    private static bool IsHallucination(string text)
+    {
+        var trimmed = text.Trim(' ', '.', '!', '?', ',', '"', '\'', ':', ';');
+        return HallucinationPhrases.Contains(trimmed) ||
+               trimmed.StartsWith("subtitles by", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string RemoveAnnotations(string text)

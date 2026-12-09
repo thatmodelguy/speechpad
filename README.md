@@ -38,3 +38,5 @@ Requires the .NET 8 SDK to build. The published folder is self-contained.
 ## Troubleshooting
 
 If the mic level in the status line stays in single digits while you talk, raise the input level for that microphone in Windows sound settings (or pick a different mic above). Very quiet input makes Whisper both slower and less accurate.
+
+Whisper sometimes writes a description of a background sound (for example “people talking” or “water splashing”) when it hears noise but no words. These descriptions are discarded, so they never reach your notes.
